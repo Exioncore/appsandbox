@@ -978,6 +978,19 @@ static BOOL hcs_ensure_state_file(PCWSTR path, HRESULT (WINAPI *create_file)(PCW
     return SUCCEEDED(hr);
 }
 
+/* Round v up to the next power of two (v unchanged if already one).
+   Used to size the GPU-PV MMIO gap: PCI BARs are power-of-two sized, so a
+   24 GB card's framebuffer BAR is 32 GB with Resizable BAR — the gap must
+   fit the rounded-up BAR, not the raw VRAM figure. */
+static UINT64 hcs_round_up_pow2(UINT64 v)
+{
+    if (v <= 1) return 1;
+    v--;
+    v |= v >> 1;  v |= v >> 2;  v |= v >> 4;
+    v |= v >> 8;  v |= v >> 16; v |= v >> 32;
+    return v + 1;
+}
+
 BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
                        wchar_t *json_out, size_t json_out_chars)
 {
@@ -989,6 +1002,7 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
     wchar_t net_section[512];
     wchar_t secureboot_section[512];
     wchar_t nested_section[128];
+    wchar_t mmio_section[64];
     wchar_t security_section[512];
     wchar_t guest_state_section[1024];
     wchar_t video_section[2048];
@@ -1199,6 +1213,33 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
     if (hcs_nested_virt_supported())
         wcscpy_s(nested_section, 128, L",\"ExposeVirtualizationExtensions\":true");
 
+    /* GPU-PV VMs: size the high MMIO gap so the guest can map the GPU's
+       framebuffer BAR plus its control/doorbell BARs through one window.
+       HighMmioGapInMB is a documented HCS Memory-struct field (schema 2.3+,
+       "High MMIO region allocated above 4GB" — see learn.microsoft.com/en-us/
+       virtualization/api/hcs/schemareference). PCI BARs are power-of-two
+       sized — a 24 GB card exposes a 32 GB framebuffer BAR (Resizable BAR
+       rounds up to the next power of two) — so an exactly-VRAM-sized gap is
+       under-provisioned: the guest can't fully map the framebuffer and games
+       touching high VRAM offsets crash. Round up to the next power of two and
+       add a fixed margin for the other BARs. Over-sizing is harmless (the gap
+       is address space, not RAM). Omitted when the VRAM query fails, leaving
+       the JSON unchanged. */
+    mmio_section[0] = L'\0';
+    if (config->gpu_mode == GPU_DEFAULT && !config->is_template) {
+        UINT64 vram_mb = gpu_get_dedicated_vram_mb(config->gpu_id);
+        if (vram_mb > 0) {
+            UINT64 gap_mb = hcs_round_up_pow2(vram_mb) + 512;
+            swprintf_s(mmio_section, 64, L",\"HighMmioGapInMB\":%llu",
+                (unsigned long long)gap_mb);
+            ui_log(L"GPU-PV: %llu MB dedicated VRAM -> HighMmioGapInMB=%llu MB",
+                (unsigned long long)vram_mb, (unsigned long long)gap_mb);
+        } else {
+            ui_log(L"GPU-PV: dedicated VRAM query failed; "
+                   L"using default MMIO gap.");
+        }
+    }
+
     written = swprintf_s(json_out, json_out_chars,
         L"{"
         L"\"SchemaVersion\":{\"Major\":2,\"Minor\":1},"
@@ -1217,6 +1258,7 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
                     L"\"AllowOvercommit\":true,"
                     L"\"EnableDeferredCommit\":true,"
                     L"\"EnableColdDiscardHint\":true"
+                    L"%s"
                 L"},"
                 L"\"Processor\":{"
                     L"\"Count\":%lu"
@@ -1249,6 +1291,7 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
         config->name,
         secureboot_section,
         config->ram_mb,
+        mmio_section,
         config->cpu_cores,
         nested_section,
         vhdx_esc,

@@ -5,6 +5,7 @@
 #include <cfgmgr32.h>
 #include <wbemidl.h>
 #include <oleauto.h>
+#include <dxgi1_2.h>
 #include <stdio.h>
 
 #pragma comment(lib, "setupapi.lib")
@@ -13,6 +14,8 @@
 #pragma comment(lib, "uuid.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "oleaut32.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "dxguid.lib")
 
 /* {064092b3-625e-43bf-9eb5-dc845897dd59} — GPU Partition Adapter interface */
 static const GUID GUID_GPU_PARTITION_ADAPTER = {
@@ -472,6 +475,73 @@ BOOL gpu_is_available(const wchar_t *gpu_id)
     }
     SetupDiDestroyDeviceInfoList(iface_set);
     return found;
+}
+
+/* ---- Dedicated VRAM query (DXGI) ---- */
+
+/* Microsoft's virtual adapters (WARP / Remote Desktop) report unusable video
+   memory and are never GPU-PV candidates. */
+#define DXGI_VENDOR_MICROSOFT 0x1414
+
+/* Case-insensitive substring search: device interface paths are lowercase
+   (\\?\pci#ven_...), device instance paths are uppercase (PCI\VEN_...). */
+static const wchar_t *wstr_find_ci(const wchar_t *haystack, const wchar_t *needle)
+{
+    size_t len = wcslen(needle);
+    for (; *haystack; haystack++)
+        if (_wcsnicmp(haystack, needle, len) == 0)
+            return haystack;
+    return NULL;
+}
+
+UINT64 gpu_get_dedicated_vram_mb(const wchar_t *gpu_id)
+{
+    IDXGIFactory1 *factory = NULL;
+    IDXGIAdapter1 *adapter = NULL;
+    DXGI_ADAPTER_DESC1 desc;
+    UINT64 result = 0;
+    UINT i = 0;
+    unsigned vid = 0, did = 0;
+    const wchar_t *ven, *dev;
+
+    if (gpu_id && gpu_id[0]) {
+        /* Interface paths embed the PCI IDs, e.g.
+           \\?\pci#ven_10de&dev_2684&subsys_12345678-10de&rev_a1#... */
+        ven = wstr_find_ci(gpu_id, L"ven_");
+        dev = wstr_find_ci(gpu_id, L"dev_");
+        if (!ven || !dev ||
+            swscanf_s(ven + 4, L"%04x", &vid) != 1 ||
+            swscanf_s(dev + 4, L"%04x", &did) != 1)
+            return 0;
+    }
+
+    if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory)))
+        return 0;
+
+    while (SUCCEEDED(factory->lpVtbl->EnumAdapters1(factory, i++, &adapter))) {
+        if (SUCCEEDED(adapter->lpVtbl->GetDesc1(adapter, &desc)) &&
+            desc.VendorId != DXGI_VENDOR_MICROSOFT) {
+            UINT64 mb = (UINT64)desc.DedicatedVideoMemory / (1024 * 1024);
+            if (!vid) {
+                /* Default GPU mode: the largest physical adapter wins. The
+                   MMIO gap is address space, not RAM, so over-sizing is
+                   harmless. */
+                if (mb > result) result = mb;
+            } else if (desc.VendorId == vid && desc.DeviceId == did) {
+                result = mb;
+                /* Release before breaking — the shared release below is
+                   skipped on this path. */
+                adapter->lpVtbl->Release(adapter);
+                adapter = NULL;
+                break;
+            }
+        }
+        adapter->lpVtbl->Release(adapter);
+        adapter = NULL;
+    }
+
+    if (factory) factory->lpVtbl->Release(factory);
+    return result;
 }
 
 /* ---- Share helpers ---- */

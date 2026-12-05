@@ -41,6 +41,13 @@ typedef struct {
 BOOL gpu_enumerate(GpuList *list);
 BOOL gpu_is_available(const wchar_t *gpu_id);
 
+/* Dedicated video memory of a host GPU in MB, via DXGI.
+   gpu_id: GPU-PV partition adapter interface path (VmConfig.gpu_id).
+   NULL/empty means "Default GPU" mode — the largest physical adapter
+   is used instead. Returns 0 if the GPU cannot be identified or DXGI
+   is unavailable; callers should treat 0 as "unknown". */
+UINT64 gpu_get_dedicated_vram_mb(const wchar_t *gpu_id);
+
 /* Get the DriverStore folder path for the default GPU-PV capable GPU.
    Returns TRUE and fills out_path on success.
    out_folder receives just the folder name (e.g. "nvltsi.inf_amd64_xxx"). */
