@@ -69,6 +69,7 @@ typedef struct {
 #define DISPLAY_GPU_CAP_REFRESH 8u
 #define DISPLAY_GPU_CAP_SNAPSHOT 16u
 #define DISPLAY_GPU_COLOR_PQ 32u
+#define DISPLAY_GPU_CAP_REFRESH_HI 64u /* Guest accepts refresh rates above 120 Hz, up to DISPLAY_MAX_REFRESH. */
 #define DISPLAY_GPU_FENCE_SLOTS (DISPLAY_GPU_SLOTS * 2)
 #define DISPLAY_SIZE_GUEST    0u
 #define DISPLAY_SIZE_WINDOW   1u
@@ -77,7 +78,12 @@ typedef struct {
 #define DISPLAY_MAX_WIDTH     7680u
 #define DISPLAY_MAX_HEIGHT    4320u
 #define DISPLAY_MIN_REFRESH   24u
-#define DISPLAY_MAX_REFRESH   120u
+/* Maximum refresh rate the protocol can carry. Guests that have not
+ * advertised DISPLAY_GPU_CAP_REFRESH_HI must not be sent anything above
+ * DISPLAY_LEGACY_MAX_REFRESH -- older VDD/agent builds validate the resize
+ * refresh against the 120 Hz cap and reject anything higher. */
+#define DISPLAY_MAX_REFRESH   240u
+#define DISPLAY_LEGACY_MAX_REFRESH 120u
 
 #pragma pack(push, 1)
 typedef struct {

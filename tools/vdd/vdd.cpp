@@ -668,6 +668,9 @@ static BOOL VddSendGpuPacket(VDD_SWAP_PROC* proc, UINT type, HRESULT status, UIN
         packet.reserved |= DISPLAY_GPU_CAP_SNAPSHOT;
         if (proc->pOwner->hDisplayWork && !asb_transport_is_ivshmem()) {
             packet.reserved |= DISPLAY_GPU_CAP_REFRESH;
+            /* Hosts may pass host-monitor rates above the legacy 120 Hz cap
+             * only when this is advertised. */
+            packet.reserved |= DISPLAY_GPU_CAP_REFRESH_HI;
             packet.handle = WdfObjectGet_MonitorContextWrapper(proc->hMonitor)->modes[0].refresh;
         }
         packet.slot = WdfObjectGet_MonitorContextWrapper(proc->hMonitor)->matchWindow
@@ -1723,12 +1726,37 @@ static NTSTATUS VddCreateMonitor(VDD_DEVICE_CONTEXT* ctx,
     monitorInfo.MonitorType = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI;
     monitorInfo.ConnectorIndex = 0;
     ResolutionEntry modes[VDD_MAX_MODES] = {};
-    UINT modeCount = 1;
-    modes[0] = { width, height, refresh };
+    UINT modeCount = 0;
+    modes[modeCount++] = { width, height, refresh };
     if (!matchWindow) {
+        /* Expose every supported resolution at 60 Hz plus high-refresh variants
+         * (120/144/240 Hz) so each resolution keeps its resolution when the
+         * refresh rate changes (e.g. 2560x1080 @ 120 Hz). Skip duplicates of
+         * the current mode and of each other. */
+        static const UINT kRefreshes[] = { 60, 120, 144, 240 };
         for (UINT i = 0; i < g_NumResolutions; ++i) {
-            if (g_SupportedResolutions[i].width != width || g_SupportedResolutions[i].height != height)
-                modes[modeCount++] = g_SupportedResolutions[i];
+            for (UINT r = 0; r < ARRAYSIZE(kRefreshes); ++r) {
+                ResolutionEntry candidate = { g_SupportedResolutions[i].width,
+                    g_SupportedResolutions[i].height, kRefreshes[r] };
+                /* Skip modes whose pixel clock exceeds what the monitor range
+                 * descriptor advertises (VDD_MAX_PIXEL_CLOCK, 2550 MHz), so the
+                 * EDID stays internally consistent -- e.g. 7680x4320@120 would
+                 * need ~4.1 GHz. Everything at or below the limit encodes and
+                 * reads back cleanly through the 24-bit extension-block clock
+                 * field (see VddBuildEdid / VddReadModes), unlike the 16-bit
+                 * field in the base block's detailed timing descriptor, which
+                 * VddBuildEdid already guards separately. */
+                UINT64 pixclk = (UINT64)(candidate.width + 160) * (candidate.height + 30) *
+                    candidate.refresh / 10000;
+                if (pixclk > VDD_MAX_PIXEL_CLOCK) continue;
+                BOOL dup = FALSE;
+                for (UINT m = 0; m < modeCount; ++m) {
+                    if (modes[m].width == candidate.width && modes[m].height == candidate.height &&
+                        modes[m].refresh == candidate.refresh) { dup = TRUE; break; }
+                }
+                if (!dup && modeCount < VDD_MAX_MODES)
+                    modes[modeCount++] = candidate;
+            }
         }
     }
     BYTE edid[VDD_EDID_BYTES];
@@ -1891,36 +1919,50 @@ static void VddUpdateDisplay(VDD_DEVICE_CONTEXT* ctx)
         ResolutionEntry resolutions[VDD_MAX_MODES];
         UINT count = VddTargetResolutions(monitor, resolutions);
         NTSTATUS status;
+        /* Heap-allocate the target-mode arrays: VDD_MAX_MODES is 77 since the
+         * high-refresh variants were added and IDDCX_TARGET_MODE(_2) entries
+         * are ~100 bytes each, which is too much to keep on the work-item
+         * stack. The two branches below use different structs, so allocate
+         * for the wider one and cast. */
+        size_t modeStride = max(sizeof(IDDCX_TARGET_MODE2), sizeof(IDDCX_TARGET_MODE));
+        BYTE* modes = (BYTE*)malloc(modeStride * VDD_MAX_MODES);
+        if (!modes) {
+            VddLog("Display: target mode allocation failed (fullModes=%d count=%u)", fullModes, count);
+            InterlockedExchange(&ctx->reconfiguring, 0);
+            return;
+        }
+        ZeroMemory(modes, modeStride * VDD_MAX_MODES);
 #pragma warning(suppress: 4127)
         if (IDD_IS_FUNCTION_AVAILABLE(IddCxMonitorUpdateModes2)) {
-            IDDCX_TARGET_MODE2 modes[VDD_MAX_MODES] = {};
+            IDDCX_TARGET_MODE2* modes2 = (IDDCX_TARGET_MODE2*)modes;
             for (UINT i = 0; i < count; ++i) {
-                modes[i].Size = sizeof(modes[i]);
-                modes[i].BitsPerComponent.Rgb = hdr
+                modes2[i].Size = sizeof(modes2[i]);
+                modes2[i].BitsPerComponent.Rgb = hdr
                     ? (IDDCX_BITS_PER_COMPONENT)(IDDCX_BITS_PER_COMPONENT_8 | IDDCX_BITS_PER_COMPONENT_10)
                     : IDDCX_BITS_PER_COMPONENT_8;
-                VddCreateMonitorMode(&modes[i].TargetVideoSignalInfo.targetVideoSignalInfo, 1,
+                VddCreateMonitorMode(&modes2[i].TargetVideoSignalInfo.targetVideoSignalInfo, 1,
                     resolutions[i].width, resolutions[i].height, resolutions[i].refresh);
             }
             IDARG_IN_UPDATEMODES2 args = {};
             args.Reason = IDDCX_UPDATE_REASON_CONFIGURATION_CONSTRAINTS;
             args.TargetModeCount = count;
-            args.pTargetModes = modes;
+            args.pTargetModes = modes2;
             status = IddCxMonitorUpdateModes2(monitor, &args);
         } else {
-            IDDCX_TARGET_MODE modes[VDD_MAX_MODES] = {};
+            IDDCX_TARGET_MODE* modes1 = (IDDCX_TARGET_MODE*)modes;
             for (UINT i = 0; i < count; ++i) {
-                modes[i].Size = sizeof(modes[i]);
-                VddCreateMonitorMode(&modes[i].TargetVideoSignalInfo.targetVideoSignalInfo, 1,
+                modes1[i].Size = sizeof(modes1[i]);
+                VddCreateMonitorMode(&modes1[i].TargetVideoSignalInfo.targetVideoSignalInfo, 1,
                     resolutions[i].width, resolutions[i].height, resolutions[i].refresh);
             }
             IDARG_IN_UPDATEMODES args = {};
             args.Reason = IDDCX_UPDATE_REASON_CONFIGURATION_CONSTRAINTS;
             args.TargetModeCount = count;
-            args.pTargetModes = modes;
+            args.pTargetModes = modes1;
             status = IddCxMonitorUpdateModes(monitor, &args);
         }
         VddLog("Display: full modes=%d count=%u status=0x%08X", fullModes, count, status);
+        free(modes);
         if (!NT_SUCCESS(status)) InterlockedExchange(&ctx->reconfiguring, 0);
         else if (ctx->hRecoveryTimer)
             WdfTimerStart(ctx->hRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(5));

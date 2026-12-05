@@ -105,9 +105,11 @@ static const ResolutionEntry g_SupportedResolutions[] = {
     { 1600, 900 },
     { 1680, 1050 },
     { 1920, 1200 },
+    { 2560, 1080 },
     { 2560, 1440 },
     { 2560, 1600 },
     { 3440, 1440 },
+    { 3840, 1080 },
     { 3840, 2160 },
     { 5120, 1440 },
     { 5120, 2880 },
@@ -115,8 +117,24 @@ static const ResolutionEntry g_SupportedResolutions[] = {
 };
 
 static const UINT g_NumResolutions = ARRAYSIZE(g_SupportedResolutions);
-static const UINT VDD_MAX_MODES = g_NumResolutions + 1;
+/* High-refresh variants (120/144/240 Hz) are generated for every resolution in
+ * VddCreateMonitor rather than hand-listed here, so each resolution keeps its
+ * resolution when the refresh rate changes (e.g. 2560x1080 @ 120 Hz). They are
+ * exposed as target modes only while the shared GPU path is active (see
+ * VddTargetResolutions), so non-GPU guests never see them. Room for all
+ * refresh variants of every base resolution plus the current-mode slot. */
+static const UINT VDD_MAX_MODES = g_NumResolutions * 4 + 1;
 static const UINT VDD_EDID_BYTES = 128 * (2 + (VDD_MAX_MODES + 4) / 5);
+/* Maximum pixel clock the EDID may advertise, in 10 kHz units (2550 MHz).
+ * Matches the max-pixel-clock byte (0xFF x 10 MHz) of the monitor range
+ * descriptor in VDD_EDID below, so the descriptor stays internally
+ * consistent: VddCreateMonitor skips any generated mode whose clock exceeds
+ * it (e.g. 7680x4320@120 would need ~4.1 GHz). Everything at or below the
+ * limit round-trips cleanly -- the extension-block timings store the clock
+ * in a 24-bit field (VddBuildEdid / VddReadModes). The 16-bit clock field
+ * exists only in the base block's single detailed timing descriptor, which
+ * VddBuildEdid guards separately. */
+static const UINT VDD_MAX_PIXEL_CLOCK = 255000u;
 
 struct RefreshRateEntry {
     UINT numerator;
@@ -181,9 +199,11 @@ static const BYTE VDD_EDID[] = {
     0x00, 0x00, 0x00, 0xFC, 0x00,
     'A', 'p', 'p', 'S', 'a', 'n', 'd', 'b', 'o', 'x', 'V', 'D', 'D',
 
-    /* Descriptor #3: Monitor range limits */
+    /* Descriptor #3: Monitor range limits -- 24-240 Hz vertical, 30-255 kHz
+     * horizontal, up to 2550 MHz pixel clock. The mode-generation filter
+     * (VDD_MAX_PIXEL_CLOCK) is aligned with this limit. */
     0x00, 0x00, 0x00, 0xFD, 0x00,
-    0x38, 0x4C, 0x1E, 0x51, 0x11, 0x00, 0x0A,
+    0x18, 0xF0, 0x1E, 0xFF, 0xFF, 0x00, 0x0A,
     0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
 
     /* Descriptor #4: Dummy (zero) */

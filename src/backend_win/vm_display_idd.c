@@ -263,6 +263,7 @@ struct VmDisplayIdd {
     BOOL                    shared_disabled;
     BOOL                    shared_resize;
     BOOL                    shared_refresh;
+    BOOL                    shared_refresh_hi;
     BOOL                    shared_screenshot;
     DXGI_FORMAT              shared_format;
     BOOL                    shared_pq;
@@ -1520,6 +1521,7 @@ static void idd_shared_release(VmDisplayIdd *d)
     d->shared_ready = FALSE;
     d->shared_resize = FALSE;
     d->shared_refresh = FALSE;
+    d->shared_refresh_hi = FALSE;
     d->shared_screenshot = FALSE;
     d->shared_format = DXGI_FORMAT_UNKNOWN;
     d->shared_pq = FALSE;
@@ -1760,6 +1762,7 @@ static BOOL idd_shared_start_linux(VmDisplayIdd *d, SOCKET socket,
         d->shared_pq = (caps->reserved & DISPLAY_GPU_COLOR_PQ) != 0;
         d->shared_resize = (caps->reserved & DISPLAY_GPU_CAP_RESIZE) != 0;
         d->shared_refresh = (caps->reserved & DISPLAY_GPU_CAP_REFRESH) != 0;
+        d->shared_refresh_hi = (caps->reserved & DISPLAY_GPU_CAP_REFRESH_HI) != 0;
         d->shared_refresh_rate = d->shared_refresh ? (UINT)caps->handle : 60;
         d->guest_size_mode = caps->slot == DISPLAY_SIZE_WINDOW ? DISPLAY_SIZE_WINDOW : DISPLAY_SIZE_GUEST;
     }
@@ -1893,7 +1896,14 @@ static void idd_update_display_size(VmDisplayIdd *d, BOOL follow)
     height = d->frame_height;
     refresh = 60;
     if (mode == DISPLAY_SIZE_WINDOW) {
-        if (d->shared_refresh) refresh = idd_monitor_refresh(d->hwnd);
+        if (d->shared_refresh) {
+            /* Older guests (and Linux agents) validate the resize refresh
+             * against the legacy 120 Hz cap, so only send above it when the
+             * guest advertised DISPLAY_GPU_CAP_REFRESH_HI. */
+            UINT max_refresh = d->shared_refresh_hi ? DISPLAY_MAX_REFRESH
+                                                    : DISPLAY_LEGACY_MAX_REFRESH;
+            refresh = min(idd_monitor_refresh(d->hwnd), max_refresh);
+        }
         GetClientRect(d->hwnd, &rc);
         width = max(DISPLAY_MIN_WIDTH, min(DISPLAY_MAX_WIDTH, (UINT)rc.right));
         height = max(DISPLAY_MIN_HEIGHT, min(DISPLAY_MAX_HEIGHT, (UINT)rc.bottom));
@@ -2890,6 +2900,7 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
                     EnterCriticalSection(&d->frame_cs);
                     d->shared_resize = (packet.reserved & DISPLAY_GPU_CAP_RESIZE) != 0;
                     d->shared_refresh = (packet.reserved & DISPLAY_GPU_CAP_REFRESH) != 0;
+                    d->shared_refresh_hi = (packet.reserved & DISPLAY_GPU_CAP_REFRESH_HI) != 0;
                     d->shared_screenshot = (packet.reserved & DISPLAY_GPU_CAP_SNAPSHOT) != 0;
                     d->shared_format = (DXGI_FORMAT)packet.format;
                     d->shared_refresh_rate = d->shared_refresh ? (UINT)packet.handle : 60;
