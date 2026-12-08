@@ -28,6 +28,8 @@
 #include <ks.h>
 #include <ksmedia.h>
 #include <wtsapi32.h>
+#include <avrt.h>
+#include <mmsystem.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include "../transport/asb_transport.h"   /* AF_HYPERV on PC, ivshmem on Mac */
@@ -35,6 +37,8 @@
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "wtsapi32.lib")
+#pragma comment(lib, "avrt.lib")
+#pragma comment(lib, "winmm.lib")
 
 /* ---- GUID storage (materialize COM + KS GUIDs locally) ---- */
 
@@ -410,6 +414,27 @@ int main(void)
 {
     HRESULT hr;
     AsbListener *l;
+    HANDLE mmcss_task = NULL;
+    DWORD  mmcss_index = 0;
+    DWORD  mmcss_err = 0;
+
+    /* Under heavy guest load (e.g. a game using most of the VRAM/RAM) this
+       loopback-capture thread can be starved: the 5 ms drain poll overshoots
+       and the 40 ms WASAPI loopback buffer overflows, dropping audio and
+       causing host-side stutter. MMCSS "Pro Audio" gives the thread top
+       multimedia scheduling priority plus ~1 ms timer resolution so it always
+       drains in time; timeBeginPeriod(1) keeps Sleep() accurate. Neither adds
+       latency — they only keep the capture running. */
+    mmcss_task = AvSetMmThreadCharacteristicsW(L"Pro Audio", &mmcss_index);
+    /* Snapshot the error code immediately: timeBeginPeriod() below can
+       clobber the last-error value before the failure log reads it. */
+    mmcss_err = GetLastError();
+    timeBeginPeriod(1);
+    if (mmcss_task)
+        audio_log("Audio priority: MMCSS 'Pro Audio' active (task=%lu).", mmcss_index);
+    else
+        audio_log("Audio priority: MMCSS 'Pro Audio' unavailable (err=%lu); normal priority.",
+                  mmcss_err);
 
     audio_log("Starting (PID=%lu, session=%lu).",
               GetCurrentProcessId(),
@@ -418,20 +443,20 @@ int main(void)
     hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     if (FAILED(hr)) {
         audio_log("CoInitializeEx failed (0x%08lx).", hr);
-        return 1;
+        goto cleanup;
     }
 
     if (asb_transport_init() != 0) {
         audio_log("asb_transport_init failed.");
         CoUninitialize();
-        return 1;
+        goto cleanup;
     }
 
     l = asb_listen(ASB_CH_AUDIO);
     if (!l) {
         audio_log("asb_listen(ASB_CH_AUDIO) failed.");
         CoUninitialize();
-        return 1;
+        goto cleanup;
     }
     audio_log("Listening on audio channel (transport=%s).",
               asb_transport_is_ivshmem() ? "ivshmem" : "hyperv");
@@ -447,4 +472,14 @@ int main(void)
         asb_close(c);
         audio_log("Host disconnected.");
     }
+
+cleanup:
+    /* Shared teardown for every early-exit path, reverse of acquisition
+       order: COM is already released inline above (only the paths that
+       initialized it), so all that remains is dropping the MMCSS
+       classification and the timer-resolution request. The normal path never
+       reaches here - the accept loop runs until the VM is destroyed. */
+    if (mmcss_task) AvRevertMmThreadCharacteristics(mmcss_task);
+    timeEndPeriod(1);
+    return 1;
 }
